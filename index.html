@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#090b10">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="SirenLoop">
+  <meta name="description" content="Choisissez des fréquences et jouez-les en boucle avec un intervalle en secondes ou en cycles/min. Conçu pour téléphone.">
+  <title>SirenLoop — Fréquences &amp; Sirène en boucle</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@500;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="app-header">
+      <div class="brand">
+        <img src="./icons/icon.svg" alt="" class="brand-icon" width="32" height="32">
+        <div>
+          <h1>SirenLoop</h1>
+          <p class="brand-sub">Fréquences &amp; Sirène</p>
+        </div>
+      </div>
+      <div id="statusBadge" class="status-badge" aria-live="polite">
+        <span class="status-dot"></span>
+        <span id="statusText">En pause</span>
+      </div>
+    </header>
+
+    <main class="main-content">
+      <!-- Signal Monitor -->
+      <section class="card monitor-card" aria-label="Visualisation du signal">
+        <div class="scope-wrap">
+          <canvas id="scopeCanvas" width="680" height="200" aria-hidden="true"></canvas>
+          <div class="scope-hud">
+            <div class="hud-left">
+              <span id="hudFreq" class="hud-freq">440 Hz</span>
+              <span id="hudNote" class="hud-note">La4</span>
+            </div>
+            <div class="hud-right">
+              <span id="hudRate" class="hud-rate">60 c/min • 1.00 s</span>
+              <span id="hudWave" class="hud-wave">Sinus</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="timeline-wrap">
+          <div id="cycleTimeline" class="cycle-timeline" aria-hidden="true"></div>
+          <div id="cyclePlayhead" class="cycle-playhead" aria-hidden="true"></div>
+        </div>
+        <p id="cycleSummaryLine" class="cycle-summary"></p>
+      </section>
+
+      <!-- Presets Rail -->
+      <section class="presets-section" aria-label="Préréglages">
+        <div class="section-row">
+          <h2 class="section-title">Préréglages</h2>
+          <button id="savePresetBtn" type="button" class="ghost-btn">+ Sauvegarder</button>
+        </div>
+        <div id="presetsTrack" class="presets-track" role="list"></div>
+      </section>
+
+      <!-- Frequencies Card -->
+      <section class="card" aria-label="Choix des fréquences">
+        <div class="card-header">
+          <div>
+            <h2>Fréquences</h2>
+            <p id="freqCountHint" class="card-sub">1 fréquence dans la boucle</p>
+          </div>
+          <button id="addFreqBtn" type="button" class="accent-pill-btn">+ Ajouter</button>
+        </div>
+
+        <div id="freqSequence" class="freq-sequence" role="tablist" aria-label="Étapes de fréquence"></div>
+
+        <div class="freq-editor">
+          <div class="editor-toolbar">
+            <span id="editingStepLabel" class="step-label">Étape 1</span>
+            <div class="step-actions">
+              <button id="previewBtn" type="button" class="preview-btn" aria-label="Écouter cette fréquence">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>
+                <span>Écouter</span>
+              </button>
+              <button id="moveLeftBtn" type="button" class="icon-btn" title="Déplacer avant" aria-label="Déplacer avant">‹</button>
+              <button id="moveRightBtn" type="button" class="icon-btn" title="Déplacer après" aria-label="Déplacer après">›</button>
+              <button id="dupFreqBtn" type="button" class="icon-btn" title="Dupliquer" aria-label="Dupliquer">+</button>
+              <button id="delFreqBtn" type="button" class="icon-btn danger" title="Supprimer" aria-label="Supprimer">✕</button>
+            </div>
+          </div>
+
+          <div class="freq-readout-row">
+            <label class="sr-only" for="freqInput">Fréquence en Hertz</label>
+            <div class="big-input-group">
+              <input id="freqInput" type="text" inputmode="decimal" value="440" autocomplete="off" aria-label="Fréquence en Hertz">
+              <span class="unit-tag">Hz</span>
+            </div>
+            <span id="noteBadge" class="note-badge">La4</span>
+          </div>
+
+          <div class="stepper-grid" role="group" aria-label="Ajustement fin de la fréquence">
+            <button type="button" class="step-btn" data-freq-delta="-50">-50</button>
+            <button type="button" class="step-btn" data-freq-delta="-10">-10</button>
+            <button type="button" class="step-btn" data-freq-delta="-1">-1</button>
+            <button type="button" class="step-btn" data-freq-delta="1">+1</button>
+            <button type="button" class="step-btn" data-freq-delta="10">+10</button>
+            <button type="button" class="step-btn" data-freq-delta="50">+50</button>
+          </div>
+
+          <div class="slider-block">
+            <label class="sr-only" for="freqSlider">Curseur de fréquence logarithmique</label>
+            <input id="freqSlider" type="range" min="0" max="1000" step="1" value="447">
+            <div class="slider-ticks" aria-hidden="true">
+              <span>20 Hz</span>
+              <span>200</span>
+              <span>1 kHz</span>
+              <span>5 kHz</span>
+              <span>20 kHz</span>
+            </div>
+          </div>
+
+          <div class="chip-row" aria-label="Fréquences rapides">
+            <button type="button" class="mini-chip" data-quick-freq="60">60 Hz</button>
+            <button type="button" class="mini-chip" data-quick-freq="100">100 Hz</button>
+            <button type="button" class="mini-chip" data-quick-freq="432">432 Hz</button>
+            <button type="button" class="mini-chip" data-quick-freq="440">440 Hz</button>
+            <button type="button" class="mini-chip" data-quick-freq="528">528 Hz</button>
+            <button type="button" class="mini-chip" data-quick-freq="650">650 Hz</button>
+            <button type="button" class="mini-chip" data-quick-freq="1000">1 kHz</button>
+            <button type="button" class="mini-chip" data-quick-freq="4000">4 kHz</button>
+            <button type="button" class="mini-chip" data-quick-freq="10000">10 kHz</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Timing & Loop Card -->
+      <section class="card" aria-label="Intervalle et rythme de boucle">
+        <div class="card-header">
+          <div>
+            <h2>Intervalle &amp; Boucle</h2>
+            <p class="card-sub">Secondes ou Cycles / minute</p>
+          </div>
+        </div>
+
+        <div class="segmented" role="tablist" aria-label="Unité d'intervalle">
+          <button id="modeSecondsBtn" type="button" class="seg-btn active" role="tab" aria-selected="true">
+            Secondes (s)
+          </button>
+          <button id="modeCpmBtn" type="button" class="seg-btn" role="tab" aria-selected="false">
+            Cycles / min
+          </button>
+        </div>
+
+        <div class="interval-readout-row">
+          <div class="big-input-group">
+            <input id="intervalInput" type="text" inputmode="decimal" value="1.00" autocomplete="off" aria-label="Valeur de l'intervalle">
+            <span id="intervalUnitTag" class="unit-tag">s</span>
+          </div>
+          <div class="interval-steppers">
+            <button id="intervalDecBtn" type="button" class="icon-btn large" aria-label="Diminuer l'intervalle">−</button>
+            <button id="intervalIncBtn" type="button" class="icon-btn large" aria-label="Augmenter l'intervalle">+</button>
+          </div>
+        </div>
+
+        <div class="conversion-pill">
+          <span>Équivalent :</span>
+          <strong id="reciprocalReadout">60 cycles/min</strong>
+        </div>
+
+        <div class="slider-block">
+          <label class="sr-only" for="intervalSlider">Curseur d'intervalle</label>
+          <input id="intervalSlider" type="range" min="0" max="1000" step="1" value="500">
+          <div id="intervalTicks" class="slider-ticks" aria-hidden="true"></div>
+        </div>
+
+        <div id="rhythmChips" class="chip-row" aria-label="Cadences rapides"></div>
+
+        <div class="sub-divider"></div>
+
+        <div class="duty-block">
+          <div class="label-row">
+            <label for="dutySlider">Durée du son dans le cycle</label>
+            <span id="dutyReadout" class="value-badge">50%</span>
+          </div>
+          <input id="dutySlider" type="range" min="5" max="100" step="1" value="50">
+          <p id="dutyDetail" class="hint-text">Son : 0.50 s • Silence : 0.50 s</p>
+        </div>
+
+        <div id="multiModeBlock" class="multi-mode-block" hidden>
+          <div class="sub-divider"></div>
+          <div class="label-row">
+            <span>Répartition multi-fréquences</span>
+          </div>
+          <div class="segmented compact" role="group" aria-label="Mode multi-fréquences">
+            <button id="stepModeCycleBtn" type="button" class="seg-btn active">
+              Cycle complet
+            </button>
+            <button id="stepModePerStepBtn" type="button" class="seg-btn">
+              Par fréquence
+            </button>
+          </div>
+          <p id="stepModeHint" class="hint-text">Toutes les fréquences s'enchaînent dans 1 intervalle.</p>
+        </div>
+
+        <div class="sub-divider"></div>
+
+        <div class="cycles-limit-block">
+          <div class="label-row">
+            <span>Répétition</span>
+            <span id="maxCyclesBadge" class="value-badge">Infini ∞</span>
+          </div>
+          <div class="chip-row">
+            <button type="button" class="mini-chip active" data-max-cycles="0">Infini ∞</button>
+            <button type="button" class="mini-chip" data-max-cycles="3">3× cycles</button>
+            <button type="button" class="mini-chip" data-max-cycles="5">5× cycles</button>
+            <button type="button" class="mini-chip" data-max-cycles="10">10× cycles</button>
+            <button type="button" class="mini-chip" data-max-cycles="30">30× cycles</button>
+            <label class="inline-num-chip">
+              <span>Perso</span>
+              <input id="customMaxCyclesInput" type="text" inputmode="numeric" placeholder="N" aria-label="Nombre personnalisé de cycles">
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <!-- Sound Shape & Options Card -->
+      <section class="card" aria-label="Caractère sonore et options">
+        <div class="card-header">
+          <div>
+            <h2>Son &amp; Sirène</h2>
+            <p class="card-sub">Forme d'onde et transition</p>
+          </div>
+        </div>
+
+        <div class="wave-grid" role="radiogroup" aria-label="Forme d'onde">
+          <button type="button" class="wave-btn active" data-wave="sine" aria-checked="true">
+            <svg viewBox="0 0 40 20" width="32" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+              <path d="M2 10 C7 1, 13 1, 20 10 C27 19, 33 19, 38 10"/>
+            </svg>
+            <span>Sinus</span>
+          </button>
+          <button type="button" class="wave-btn" data-wave="triangle" aria-checked="false">
+            <svg viewBox="0 0 40 20" width="32" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2 10 L11 2 L29 18 L38 10"/>
+            </svg>
+            <span>Triangle</span>
+          </button>
+          <button type="button" class="wave-btn" data-wave="square" aria-checked="false">
+            <svg viewBox="0 0 40 20" width="32" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2 10 V3 H19 V17 H36 V10"/>
+            </svg>
+            <span>Carré</span>
+          </button>
+          <button type="button" class="wave-btn" data-wave="sawtooth" aria-checked="false">
+            <svg viewBox="0 0 40 20" width="32" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2 17 L19 3 V17 L36 3"/>
+            </svg>
+            <span>Scie</span>
+          </button>
+        </div>
+
+        <div class="sub-divider"></div>
+
+        <div class="label-row">
+          <span>Transition entre fréquences</span>
+        </div>
+        <div class="segmented compact" role="group" aria-label="Mode de transition">
+          <button id="transCutBtn" type="button" class="seg-btn active">Nette (Tonalité)</button>
+          <button id="transGlideBtn" type="button" class="seg-btn">Glissée (Sirène)</button>
+        </div>
+        <p id="transitionHint" class="hint-text">Ajoutez au moins 2 fréquences pour activer le glissement sirène.</p>
+
+        <div class="sub-divider"></div>
+
+        <label class="toggle-row">
+          <div>
+            <span class="toggle-title">Garder l'écran allumé</span>
+            <span class="toggle-desc">Empêche la mise en veille du téléphone pendant la lecture</span>
+          </div>
+          <input id="wakeLockToggle" type="checkbox" checked>
+          <span class="switch-ui" aria-hidden="true"></span>
+        </label>
+      </section>
+    </main>
+
+    <!-- Bottom Thumb Transport Dock -->
+    <footer class="bottom-dock">
+      <div class="volume-row">
+        <button id="muteBtn" type="button" class="mute-btn" aria-label="Couper ou rétablir le son">
+          <svg id="volIconOn" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02z"/></svg>
+          <svg id="volIconOff" viewBox="0 0 24 24" width="20" height="20" fill="currentColor" hidden aria-hidden="true"><path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z"/></svg>
+        </button>
+        <label class="sr-only" for="volumeSlider">Volume sonore</label>
+        <input id="volumeSlider" type="range" min="0" max="100" step="1" value="65">
+        <span id="volumeText" class="volume-text">65%</span>
+      </div>
+
+      <button id="playToggleBtn" type="button" class="play-cta">
+        <span id="playIcon" class="play-icon" aria-hidden="true">▶</span>
+        <span id="playLabel" class="play-label">Jouer en boucle</span>
+        <span id="cycleCounterPill" class="cycle-pill" hidden>Cycle 1</span>
+      </button>
+    </footer>
+  </div>
+
+  <!-- Save Preset Modal (Mobile Sheet) -->
+  <div id="saveModal" class="modal-backdrop" hidden>
+    <div class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="saveModalTitle">
+      <h3 id="saveModalTitle">Sauvegarder le préréglage</h3>
+      <p class="modal-desc">Enregistrez vos fréquences et votre cadence sur cet appareil.</p>
+      <label class="sr-only" for="presetNameInput">Nom du préréglage</label>
+      <input id="presetNameInput" type="text" maxlength="32" placeholder="Ex : Sirène atelier 45 c/min">
+      <div class="modal-actions">
+        <button id="cancelSaveBtn" type="button" class="seg-btn">Annuler</button>
+        <button id="confirmSaveBtn" type="button" class="accent-pill-btn">Enregistrer</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./src/app.js"></script>
+</body>
+</html>
