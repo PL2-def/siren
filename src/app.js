@@ -726,39 +726,58 @@ document.querySelectorAll('[data-quick-freq]').forEach((btn) => {
   });
 });
 
-// Preview hold/tap
-const startPreview = async () => {
-  if (engine.isPlaying) return;
-  el.previewBtn.classList.add('active');
-  try {
-    await engine.startPreview(state.frequencies[state.selectedIndex], state.waveform);
-  } catch {
-    el.previewBtn.classList.remove('active');
-  }
-};
+// Preview hold (mouse) + reliable tap preview (touch/click on iOS Safari)
+let previewActiveByMouse = false;
+let ignoreNextPreviewClick = false;
+let previewVisualTimer = null;
 
-const endPreview = () => {
+const stopPreviewVisual = () => {
+  if (previewVisualTimer) {
+    clearTimeout(previewVisualTimer);
+    previewVisualTimer = null;
+  }
   el.previewBtn.classList.remove('active');
-  engine.stopPreview(false);
 };
 
 el.previewBtn.addEventListener('pointerdown', (e) => {
-  e.preventDefault();
-  startPreview();
-});
-el.previewBtn.addEventListener('pointerup', endPreview);
-el.previewBtn.addEventListener('pointercancel', endPreview);
-el.previewBtn.addEventListener('pointerleave', endPreview);
-el.previewBtn.addEventListener('keydown', (e) => {
-  if ((e.key === 'Enter' || e.key === ' ') && !e.repeat) {
-    e.preventDefault();
-    startPreview();
+  if (e.pointerType !== 'mouse' || engine.isPlaying) return;
+  previewActiveByMouse = true;
+  ignoreNextPreviewClick = true;
+  stopPreviewVisual();
+  el.previewBtn.classList.add('active');
+  try {
+    engine.startPreview(state.frequencies[state.selectedIndex], state.waveform);
+  } catch {
+    stopPreviewVisual();
   }
 });
-el.previewBtn.addEventListener('keyup', (e) => {
-  if (e.key === 'Enter' || e.key === ' ') {
-    e.preventDefault();
-    endPreview();
+
+const endMousePreview = () => {
+  if (!previewActiveByMouse) return;
+  previewActiveByMouse = false;
+  stopPreviewVisual();
+  engine.stopPreview(false);
+  window.setTimeout(() => {
+    ignoreNextPreviewClick = false;
+  }, 120);
+};
+
+el.previewBtn.addEventListener('pointerup', endMousePreview);
+el.previewBtn.addEventListener('pointercancel', endMousePreview);
+el.previewBtn.addEventListener('pointerleave', endMousePreview);
+
+el.previewBtn.addEventListener('click', () => {
+  if (engine.isPlaying || previewActiveByMouse || ignoreNextPreviewClick) {
+    ignoreNextPreviewClick = false;
+    return;
+  }
+  stopPreviewVisual();
+  el.previewBtn.classList.add('active');
+  try {
+    engine.startPreview(state.frequencies[state.selectedIndex], state.waveform, 750);
+    previewVisualTimer = window.setTimeout(stopPreviewVisual, 750);
+  } catch {
+    stopPreviewVisual();
   }
 });
 
@@ -957,12 +976,12 @@ el.muteBtn.addEventListener('click', () => {
   renderVolume();
 });
 
-el.playToggleBtn.addEventListener('click', async () => {
+el.playToggleBtn.addEventListener('click', () => {
   if (engine.isPlaying) {
     engine.stop();
   } else {
     try {
-      await engine.start(getEngineConfig());
+      engine.start(getEngineConfig());
     } catch (err) {
       el.statusText.textContent = err?.message || 'Erreur audio';
     }
@@ -1102,9 +1121,13 @@ function drawFrame() {
     ctx2d.restore();
 
     if (!vis.isPreview) {
-      el.statusText.textContent = vis.isSounding
-        ? `En boucle • Cycle ${vis.activeCycleNumber}`
-        : `Silence • Cycle ${vis.activeCycleNumber}`;
+      if (engine.getContextState() !== 'running') {
+        el.statusText.textContent = 'Activation audio…';
+      } else {
+        el.statusText.textContent = vis.isSounding
+          ? `En boucle • Cycle ${vis.activeCycleNumber}`
+          : `Silence • Cycle ${vis.activeCycleNumber}`;
+      }
       el.cycleCounterPill.textContent =
         state.maxCycles > 0
           ? `Cycle ${vis.activeCycleNumber}/${state.maxCycles}`

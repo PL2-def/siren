@@ -1,8 +1,43 @@
 import { computeCycleSchedule, clampFreq } from './schedule.js';
 
 const LOOKAHEAD_MS = 25;
-const SCHEDULE_AHEAD_SEC = 0.14;
-const MAX_MASTER_GAIN = 0.85;
+const SCHEDULE_AHEAD_SEC = 0.16;
+const MAX_MASTER_GAIN = 0.95;
+
+function createSilentWavDataUri() {
+  const sampleRate = 22050;
+  const numSamples = 11025; // 0.5s silent 16-bit mono PCM
+  const dataSize = numSamples * 2;
+  const buffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buffer);
+
+  const writeStr = (offset, str) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true); // ByteRate
+  view.setUint16(32, 2, true); // BlockAlign
+  view.setUint16(34, 16, true); // BitsPerSample
+  writeStr(36, 'data');
+  view.setUint32(40, dataSize, true);
+
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return `data:audio/wav;base64,${btoa(binary)}`;
+}
 
 export class AudioLoopEngine {
   constructor({ onCycleComplete, onAutoStop, onStateChange } = {}) {
@@ -12,6 +47,10 @@ export class AudioLoopEngine {
     this.masterGain = null;
     this.analyser = null;
     this.waveformBuffer = null;
+
+    this.silentAudio = null;
+    this._silentWavUri = null;
+    this._unlockedBuffer = false;
 
     this.previewOsc = null;
     this.previewGain = null;
@@ -44,11 +83,66 @@ export class AudioLoopEngine {
     this.currentCycleStartTime = 0;
     this._envOpen = false;
     this._lastScheduledEndFreq = 440;
+    this._lastSoundEndTime = 0;
     this._autoStopTime = null;
+    this._needsTimeAnchor = false;
 
     // Visual synchronization queue
     this.visualEvents = [];
     this.completedCycles = 0;
+  }
+
+  _enablePlaybackSession() {
+    try {
+      if (typeof navigator !== 'undefined' && 'audioSession' in navigator) {
+        navigator.audioSession.type = 'playback';
+      }
+    } catch {
+      // Ignore if unsupported
+    }
+  }
+
+  _ensureSilentAudio() {
+    if (typeof Audio === 'undefined') return null;
+    if (!this.silentAudio) {
+      if (!this._silentWavUri) {
+        this._silentWavUri = createSilentWavDataUri();
+      }
+      const el = new Audio();
+      el.src = this._silentWavUri;
+      // Keep looping silent audio only when AudioSession API is unavailable (older iOS / WKWebView)
+      el.loop = !(typeof navigator !== 'undefined' && 'audioSession' in navigator);
+      el.preload = 'auto';
+      el.playsInline = true;
+      el.setAttribute('playsinline', '');
+      el.setAttribute('webkit-playsinline', '');
+      el.volume = 1.0;
+      this.silentAudio = el;
+    }
+    return this.silentAudio;
+  }
+
+  _playSilentAudioSync() {
+    const audio = this._ensureSilentAudio();
+    if (!audio) return;
+    try {
+      if (audio.ended) audio.currentTime = 0;
+      const p = audio.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch(() => {});
+      }
+    } catch {
+      // Ignore autoplay errors
+    }
+  }
+
+  _pauseSilentAudio() {
+    if (!this.silentAudio) return;
+    try {
+      this.silentAudio.pause();
+    } catch {
+      // Ignore
+    }
   }
 
   _ensureContext() {
@@ -57,7 +151,19 @@ export class AudioLoopEngine {
       if (!AudioCtx) {
         throw new Error('Web Audio API non supportée par ce navigateur.');
       }
-      this.ctx = new AudioCtx({ latencyHint: 'interactive' });
+      this.ctx = new AudioCtx();
+      this.ctx.addEventListener?.('statechange', () => {
+        if (!this.isPlaying || !this.ctx) return;
+        if (this.ctx.state === 'running') {
+          this._runScheduler();
+        } else {
+          try {
+            this.ctx.resume().catch(() => {});
+          } catch {
+            // Ignore
+          }
+        }
+      });
     }
     if (!this.masterGain) {
       this.masterGain = this.ctx.createGain();
@@ -68,38 +174,87 @@ export class AudioLoopEngine {
       this.analyser.smoothingTimeConstant = 0.78;
       this.waveformBuffer = new Uint8Array(this.analyser.fftSize);
 
+      // Direct output + parallel analyser tap (safer on iOS WebKit)
+      this.masterGain.connect(this.ctx.destination);
       this.masterGain.connect(this.analyser);
-      this.analyser.connect(this.ctx.destination);
     }
     return this.ctx;
   }
 
   _effectiveMasterGain(vol) {
-    // Perceived loudness curve (quadratic) capped safely below clipping
     const clamped = Math.max(0, Math.min(1, Number(vol) || 0));
-    return clamped * clamped * MAX_MASTER_GAIN;
+    if (clamped === 0) return 0;
+    return Math.pow(clamped, 1.4) * MAX_MASTER_GAIN;
+  }
+
+  /**
+   * Synchronous user-gesture unlock for iOS Safari & Chrome.
+   * Must be called directly inside click/touchend without preceding await.
+   */
+  unlockSync() {
+    this._enablePlaybackSession();
+    const ctx = this._ensureContext();
+
+    if (ctx.state !== 'running') {
+      try {
+        const res = ctx.resume();
+        if (res && typeof res.then === 'function') {
+          res
+            .then(() => {
+              if (this.isPlaying) this._runScheduler();
+            })
+            .catch(() => {});
+        }
+      } catch {
+        // Ignore
+      }
+    }
+
+    // Play a 1-sample silent buffer synchronously to wake iOS hardware audio
+    if (!this._unlockedBuffer || ctx.state !== 'running') {
+      try {
+        const silentBuf = ctx.createBuffer(1, 1, 22050);
+        const src = ctx.createBufferSource();
+        src.buffer = silentBuf;
+        src.connect(ctx.destination);
+        src.start(0);
+        this._unlockedBuffer = true;
+      } catch {
+        // Ignore
+      }
+    }
+
+    // Force iOS Media Playback audio session (works even when Silent/Mute switch is ON)
+    this._playSilentAudioSync();
+
+    return ctx;
   }
 
   async unlockContext() {
-    const ctx = this._ensureContext();
-    if (ctx.state === 'suspended') {
-      await ctx.resume();
+    const ctx = this.unlockSync();
+    if (ctx.state !== 'running') {
+      try {
+        await ctx.resume();
+      } catch {
+        // Ignore
+      }
     }
     return ctx;
   }
 
-  async start(newConfig = null) {
+  start(newConfig = null) {
     if (newConfig) {
       this.config = { ...this.config, ...newConfig };
       this.schedule = computeCycleSchedule(this.config);
     }
 
-    const ctx = await this.unlockContext();
+    // Unlock synchronously inside user tap BEFORE any await!
+    const ctx = this.unlockSync();
     this.stopPreview(true);
     this._teardownOscillator();
 
     const now = ctx.currentTime;
-    const startAt = now + 0.025;
+    const startAt = now + 0.03;
 
     this.envGain = ctx.createGain();
     this.envGain.gain.setValueAtTime(0, now);
@@ -120,10 +275,13 @@ export class AudioLoopEngine {
     this._lastScheduledEndFreq = this.schedule.frequencies[0];
     this._lastSoundEndTime = startAt;
     this._autoStopTime = null;
+    this._needsTimeAnchor = ctx.state !== 'running';
     this.visualEvents = [];
     this.completedCycles = 0;
 
-    this._runScheduler();
+    if (!this._needsTimeAnchor) {
+      this._runScheduler();
+    }
     this.timerId = window.setInterval(() => this._runScheduler(), LOOKAHEAD_MS);
     this.onStateChange(true);
   }
@@ -138,8 +296,10 @@ export class AudioLoopEngine {
     }
 
     this._teardownOscillator();
+    this._pauseSilentAudio();
     this.visualEvents = [];
     this._autoStopTime = null;
+    this._needsTimeAnchor = false;
     this.onStateChange(false);
   }
 
@@ -228,7 +388,6 @@ export class AudioLoopEngine {
       this.osc.frequency.cancelScheduledValues(now);
       this.osc.frequency.setTargetAtTime(newFreq, now, 0.015);
       this._lastScheduledEndFreq = newFreq;
-      // Update upcoming visual events frequency label
       for (const ev of this.visualEvents) {
         if (ev.endTime > now) ev.freq = newFreq;
       }
@@ -245,7 +404,6 @@ export class AudioLoopEngine {
     const now = this.ctx.currentTime;
     const restartAt = now + 0.03;
 
-    // Fade out cleanly before restarting aligned with updated schedule
     this.envGain.gain.cancelScheduledValues(now);
     this.envGain.gain.setValueAtTime(this.envGain.gain.value, now);
     this.envGain.gain.linearRampToValueAtTime(0, now + 0.018);
@@ -267,7 +425,34 @@ export class AudioLoopEngine {
 
   _runScheduler() {
     if (!this.isPlaying || !this.ctx || !this.osc || !this.envGain) return;
+
+    if (this.ctx.state !== 'running') {
+      try {
+        this.ctx.resume().catch(() => {});
+      } catch {
+        // Ignore
+      }
+      return;
+    }
+
     const now = this.ctx.currentTime;
+
+    if (this._needsTimeAnchor) {
+      this._needsTimeAnchor = false;
+      const startAt = now + 0.025;
+      this.nextStepTime = startAt;
+      this.currentCycleStartTime = startAt;
+      this._lastSoundEndTime = startAt;
+    } else if (this.nextStepTime < now - 0.15) {
+      // Recover cleanly if OS backgrounding/audio startup stalled JS timer
+      const catchUp = now + 0.025;
+      this.envGain.gain.cancelScheduledValues(now);
+      this.envGain.gain.setValueAtTime(0, now);
+      this._envOpen = false;
+      this.nextStepIdx = 0;
+      this.nextStepTime = catchUp;
+      this.currentCycleStartTime = catchUp;
+    }
 
     if (this._autoStopTime !== null && now >= this._autoStopTime) {
       this.stop();
@@ -275,7 +460,6 @@ export class AudioLoopEngine {
       return;
     }
 
-    // Keep events until their full cycle completes so pause progress stays accurate
     while (
       this.visualEvents.length > 0 &&
       this.visualEvents[0].cycleStartTime + this.visualEvents[0].cycleDuration < now - 0.2
@@ -308,7 +492,6 @@ export class AudioLoopEngine {
 
       this._scheduleStep(step, this.nextCycleIndex, stepStartTime, this.currentCycleStartTime);
 
-      // Advance cursor
       if (this.nextStepIdx + 1 < steps.length) {
         this.nextStepIdx += 1;
         this.nextStepTime = this.currentCycleStartTime + steps[this.nextStepIdx].startOffset;
@@ -354,7 +537,6 @@ export class AudioLoopEngine {
       this._envOpen = false;
     }
 
-    // Frequency scheduling (anchored strictly at stepStartTime to avoid unintended ramps)
     if (this.schedule.transitionMode === 'glide' && step.nextFreq !== step.freq && soundDur > 0.015) {
       if (!startsNewBurst && this._lastScheduledEndFreq !== step.freq) {
         this.osc.frequency.setValueAtTime(this._lastScheduledEndFreq, stepStartTime);
@@ -394,9 +576,9 @@ export class AudioLoopEngine {
     });
   }
 
-  async startPreview(freq, waveform = this.config.waveform) {
+  startPreview(freq, waveform = this.config.waveform, autoStopMs = 0) {
     if (this.isPlaying) return;
-    const ctx = await this.unlockContext();
+    const ctx = this.unlockSync();
     this.stopPreview(true);
 
     const safeFreq = clampFreq(freq);
@@ -404,7 +586,7 @@ export class AudioLoopEngine {
 
     this.previewGain = ctx.createGain();
     this.previewGain.gain.setValueAtTime(0, now);
-    this.previewGain.gain.linearRampToValueAtTime(0.85, now + 0.015);
+    this.previewGain.gain.linearRampToValueAtTime(0.9, now + 0.015);
     this.previewGain.connect(this.masterGain);
 
     this.previewOsc = ctx.createOscillator();
@@ -414,6 +596,10 @@ export class AudioLoopEngine {
     this.previewOsc.start(now);
 
     this._previewStartedAt = performance.now();
+
+    if (autoStopMs > 0) {
+      this.previewTimer = window.setTimeout(() => this.stopPreview(true), autoStopMs);
+    }
   }
 
   stopPreview(immediate = false) {
@@ -421,11 +607,14 @@ export class AudioLoopEngine {
       clearTimeout(this.previewTimer);
       this.previewTimer = null;
     }
-    if (!this.previewOsc || !this.ctx) return;
+    if (!this.previewOsc || !this.ctx) {
+      if (!this.isPlaying) this._pauseSilentAudio();
+      return;
+    }
 
     const elapsed = performance.now() - (this._previewStartedAt || 0);
-    if (!immediate && elapsed < 220) {
-      this.previewTimer = window.setTimeout(() => this.stopPreview(true), 220 - elapsed);
+    if (!immediate && elapsed < 260) {
+      this.previewTimer = window.setTimeout(() => this.stopPreview(true), 260 - elapsed);
       return;
     }
 
@@ -447,10 +636,17 @@ export class AudioLoopEngine {
         } catch {
           // Ignore
         }
+        if (!this.isPlaying && !this.previewOsc) {
+          this._pauseSilentAudio();
+        }
       }, 60);
     } catch {
-      // Ignore
+      if (!this.isPlaying) this._pauseSilentAudio();
     }
+  }
+
+  getContextState() {
+    return this.ctx ? this.ctx.state : 'uninitialized';
   }
 
   getVisualState() {
